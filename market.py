@@ -1,9 +1,11 @@
 """Pesquisa de imóveis comparáveis na internet (Imovirtual) e estimativa de mercado."""
 from __future__ import annotations
 
+import html
 import json
 import re
 import statistics
+import time
 import unicodedata
 
 import requests
@@ -76,64 +78,138 @@ def _loc(it: dict) -> str:
     return it.get("locationLabel", {}).get("value", "") if isinstance(it.get("locationLabel"), dict) else ""
 
 
-def pesquisar(distrito: str, concelho: str, freguesia: str, operacao: str, tipo_imovel: str,
-              tipologia: str, area: float, paginas: int = 3, log=print, rua: str = "") -> list[dict]:
-    """operacao: 'comprar' | 'arrendar'; tipo_imovel: 'apartamento' | 'moradia'."""
+def _imovirtual(distrito, concelho, freguesia, operacao, tipo_imovel, paginas, rua, log) -> list[dict]:
+    """Anúncios do Imovirtual para um local (freguesia ou concelho)."""
     base = "https://www.imovirtual.com/pt/resultados/%s/%s" % (operacao, tipo_imovel)
-    caminhos = []
-    if freguesia:
-        caminhos.append("/".join([slug(distrito), slug(concelho), slug(freguesia)]))
-    caminhos.append("/".join([slug(distrito), slug(concelho)]))
-    rooms = ROOMS.get(tipologia)
-    itens: list[dict] = []
-    usado = ""
-    for cam in caminhos:
-        try:
-            first, total_pages = _fetch_page("%s/%s?viewType=listing" % (base, cam))
-        except requests.RequestException as e:
-            log("Erro de rede: %s" % e)
-            return []
-        if first:
-            itens, usado = first, cam
-            for pg in range(2, min(total_pages, paginas) + 1):
-                try:
-                    more, _ = _fetch_page("%s/%s?viewType=listing&page=%d" % (base, cam, pg))
-                except requests.RequestException:
-                    break
-                itens += more
-            break
-    if not itens:
+    partes = [slug(distrito), slug(concelho)] + ([slug(freguesia)] if freguesia else [])
+    cam = "/".join(partes)
+    try:
+        itens, total_pages = _fetch_page("%s/%s?viewType=listing" % (base, cam))
+        for pg in range(2, min(total_pages, paginas) + 1):
+            itens += _fetch_page("%s/%s?viewType=listing&page=%d" % (base, cam, pg))[0]
+    except requests.RequestException as e:
+        log("Imovirtual indisponível: %s" % e)
         return []
-    log("Fonte: Imovirtual (%s) – %d anúncios lidos" % (usado, len(itens)))
     out = []
     for it in itens:
         preco, ar = _price(it), it.get("areaInSquareMeters")
         if not preco or not ar:
             continue
-        r = it.get("roomsNumber")
         local = _loc(it)
         rua_ok = bool(rua.strip()) and slug(rua) in slug(local + " " + (it.get("title") or ""))
         out.append(dict(
             titulo=(it.get("title") or "")[:90], preco=preco, area=float(ar),
-            quartos=r or "", local=("★ " if rua_ok else "") + local, mesma_rua=rua_ok,
+            quartos=it.get("roomsNumber") or "", local=("★ " if rua_ok else "") + local, mesma_rua=rua_ok,
             url="https://www.imovirtual.com/pt/anuncio/%s" % it.get("slug", ""),
             fonte="Imovirtual", incluir=True,
         ))
-    # filtro por tipologia e área (±35%); se ficar muito curto, relaxa a área e depois a tipologia
-    def filtra(tip: bool, tol: float):
+    return out
+
+
+def _sapo(concelho, freguesia, operacao, tipo_imovel, paginas, rua, log) -> list[dict]:
+    """Anúncios do Casa SAPO (HTML público) para um local."""
+    verbo = "comprar" if operacao == "comprar" else "alugar"
+    tipo = "apartamentos" if tipo_imovel == "apartamento" else "moradias"
+    cam = "/".join([slug(concelho)] + ([slug(freguesia)] if freguesia else []))
+    out = []
+    for pg in range(1, paginas + 1):
+        url = "https://casa.sapo.pt/%s-%s/%s/%s" % (verbo, tipo, cam, "" if pg == 1 else "?pn=%d" % pg)
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=25)
+            if r.status_code == 429:  # limite de pedidos: espera e tenta uma vez
+                time.sleep(4)
+                r = requests.get(url, headers=HEADERS, timeout=25)
+        except requests.RequestException as e:
+            log("Casa SAPO indisponível: %s" % e)
+            break
+        if r.status_code != 200:
+            break
+        time.sleep(0.7)
+        blocos = r.text.split('class="property-info-content"')[1:]
+        if not blocos:
+            break
+        for b in blocos:
+            def campo(nome):
+                m = re.search(r'class="%s">(.*?)</div>' % nome, b, re.S)
+                return html.unescape(_txt(m.group(1))).replace("\xa0", " ") if m else ""
+            tit, local, feats = campo("property-type"), campo("property-location"), campo("property-features-text")
+            preco_txt = campo("property-price-value")
+            pm = re.search(r"([\d.\s]+)\s*€", preco_txt)
+            am = re.search(r"([\d.,]+)\s*m²", feats)
+            if not pm or not am:
+                continue
+            try:
+                preco = float(re.sub(r"[^\d]", "", pm.group(1)))
+                ar = float(am.group(1).replace(".", "").replace(",", "."))
+            except ValueError:
+                continue
+            qm = re.search(r"T(\d)", tit)
+            um = re.search(r'href="[^"]*?(?:&amp;|&|\?)l=([^"]+?)(?:\?g3pid[^"]*)?"', b)
+            rua_ok = bool(rua.strip()) and slug(rua) in slug(local)
+            out.append(dict(
+                titulo=tit[:90], preco=preco, area=ar,
+                quartos=ROOMS_ORDER[min(int(qm.group(1)), 10)] if qm else "",
+                local=("★ " if rua_ok else "") + local, mesma_rua=rua_ok,
+                url=um.group(1) if um else "https://casa.sapo.pt", fonte="Casa SAPO", incluir=True,
+            ))
+    return out
+
+
+MIN_COMPARAVEIS = 6
+
+
+def pesquisar(distrito: str, concelho: str, freguesia: str, operacao: str, tipo_imovel: str,
+              tipologia: str, area: float, paginas: int = 3, log=print, rua: str = "") -> list[dict]:
+    """operacao: 'comprar' | 'arrendar'; tipo_imovel: 'apartamento' | 'moradia'.
+
+    Pesquisa por níveis (freguesia -> concelho) em várias fontes e só alarga quando há
+    poucos comparáveis. Cada anúncio devolvido traz 'nivel' (critério usado)."""
+    rooms = ROOMS.get(tipologia)
+
+    def filtra(lista, tip, tol):
         res = []
-        for c in out:
+        for c in lista:
             if tip and rooms and c["quartos"] and c["quartos"] != rooms:
                 continue
             if area and not (area * (1 - tol) <= c["area"] <= area * (1 + tol)):
                 continue
             res.append(c)
         return res
-    for tip, tol in ((True, .35), (True, .6), (False, .5)):
-        sel = filtra(tip, tol)
-        if len(sel) >= 6:
+
+    niveis = ([freguesia] if freguesia else []) + [""]
+    cache: dict[str, list[dict]] = {}
+
+    def anuncios(freg):
+        if freg not in cache:
+            todos = _imovirtual(distrito, concelho, freg, operacao, tipo_imovel, paginas, rua, log)
+            todos += _sapo(concelho, freg, operacao, tipo_imovel, paginas, rua, log)
+            vistos, unicos = set(), []
+            for c in todos:  # remove duplicados entre fontes (mesmo preço e área)
+                k = (round(c["preco"]), round(c["area"]))
+                if k not in vistos:
+                    vistos.add(k)
+                    unicos.append(c)
+            cache[freg] = unicos
+        return cache[freg]
+
+    # do mais semelhante para o mais lato: só alarga quando há poucos comparáveis
+    criterios = [(f, True, t) for t in (.25, .4) for f in niveis] + [(f, False, .4) for f in niveis]
+    for freg, tip, tol in criterios:
+        sel = filtra(anuncios(freg), tip, tol)
+        if len(sel) >= MIN_COMPARAVEIS:
+            desc = "%s · %s, área ±%d%%" % (freg or concelho, "mesma tipologia" if tip else "qualquer tipologia", tol * 100)
+            log("Fontes: %s – %d comparáveis (%s)" % (", ".join(sorted({c["fonte"] for c in sel})), len(sel), desc))
+            for c in sel:
+                c["nivel"] = desc
             return sel
-    return filtra(False, .6) or out
+    ultimo = next((cache[f] for f in niveis if cache.get(f)), [])
+    if not ultimo:
+        return []
+    sel = filtra(ultimo, False, .6) or ultimo
+    log("Poucos comparáveis (%d) – resultado com baixa confiança." % len(sel))
+    for c in sel:
+        c["nivel"] = "%s · poucos comparáveis" % concelho
+    return sel
 
 
 def estatisticas(comps: list[dict], operacao: str) -> dict | None:
